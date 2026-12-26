@@ -45,11 +45,11 @@ user `PATH` under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\...` (or
 | Operation | Standard Sandbox (`BypassSandbox: false`) | Notes |
 | :--- | :--- | :--- |
 | `video_prep.py check` / `check --fast`, `inspect-json`, `clean-vtt` | **Works** | Pure offline Python; reads skill scripts and scratch files cleanly. (`check --fast` skips `--version` subprocesses.) |
-| `video_prep.py prepare-local`, `trim`, & `extract-scenes` (workspace/scratch files) | **Works** | WinGet-installed `ffmpeg`/`ffprobe` and `C:\Windows\Fonts` work inside the sandbox. |
+| `video_prep.py prepare-local`, `trim`, `extract-scenes`, & `sample-frames` (workspace/scratch files) | **Works** | WinGet-installed `ffmpeg`/`ffprobe` and `C:\Windows\Fonts` work inside the sandbox. |
 | `deno` execution (WinGet package) | **Works** | Executable inside the sandbox. |
 | `video_prep.py storyboard` | **Blocked** -> needs `BypassSandbox: true` | Fetches YouTube storyboard JPEGs over HTTPS from `i.ytimg.com`, stitches `<KEY>_storyboard.png` via `ffmpeg`, and deletes temp JPEGs. |
 | `yt-dlp` networked requests (metadata, subtitles, audio, video, clips) | **Blocked** -> needs `BypassSandbox: true` | Fails inside sandbox with `SSL: CERTIFICATE_VERIFY_FAILED` / network isolation. |
-| `prepare-local`, `trim`, & `extract-scenes` on local files outside workspace & scratch | **May be blocked** -> retry with `BypassSandbox: true` if denied | `read_file` itself runs outside the terminal sandbox and reads ready `<= 100 MB` files directly. |
+| `prepare-local`, `trim`, `extract-scenes`, & `sample-frames` on local files outside workspace & scratch | **May be blocked** -> retry with `BypassSandbox: true` if denied | `read_file` itself runs outside the terminal sandbox and reads ready `<= 100 MB` files directly. |
 
 ---
 
@@ -72,7 +72,10 @@ user `PATH` under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\...` (or
 
 ---
 
-## 4. Tier 1.5 (`extract-scenes`), Cleanup & Codec Tips
+## 4. Tier 1.5 (`extract-scenes` & `sample-frames`), Cleanup & Codec Tips
+
+* **Do not hand-roll `PIL` or raw `ffmpeg drawtext` contact sheets on Windows:**
+  Python in this environment does not ship Pillow (`ModuleNotFoundError: No module named 'PIL'`), and hand-written `ffmpeg drawtext` commands frequently fail on Windows `C:` colon escaping or crash inside Fontconfig (`0xC0000005`). Always use `video_prep.py sample-frames --contact-sheet` (for custom `--timestamps` or `--interval`, default `--max-frames 24`, `--width 1280`, `--cols 3`) or `video_prep.py extract-scenes --contact-sheet` (for automatic scene cuts)—both are pure stdlib + Windows-safe `ffmpeg`.
 
 * **Tuning `extract-scenes --sample-fps` and `--threshold`:**
   - `--sample-fps` defaults to `2.0` (evaluating 2 frames/sec before scene
@@ -98,12 +101,13 @@ user `PATH` under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\...` (or
   (H.264/HEVC + AAC/MP3 or silent), `prepare-local` stream-copy splits
   (`-c copy`) into `< 95 MB` parts in seconds without re-encoding. Pass
   `--reencode` if you prefer downscaling to a single smaller `.mp4` instead.
-* **Cleaning raw `.vtt`/`.srt` and storyboard PNGs:**
+* **Cleaning raw `.vtt`/`.srt`, storyboard, and sample PNGs:**
   Passing `--remove-source` to `clean-vtt` automatically deletes the raw
   `.vtt`/`.srt` file once `--out <KEY>.transcript.txt` is written. During
-  pre-response cleanup, also delete any leftover `.vtt`/`.srt` files and
-  `*_storyboard.png` overview sheets alongside temporary media and scene PNGs
-  (keeping only `.info.json` and `.transcript.txt`).
+  pre-response cleanup, also delete any leftover `.vtt`/`.srt` files,
+  `*_storyboard.png`, and `*_sample_*.png` / `*_sample_contact_sheet.png` files
+  alongside temporary media and scene PNGs (keeping only `.info.json` and
+  `.transcript.txt`).
 
 ---
 
@@ -156,10 +160,27 @@ user `PATH` under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\...` (or
   Windows than Chrome/Edge due to App-Bound Encryption).
 * **Age-restricted / private / members-only videos:**
   Report the restriction clearly; do not attempt to bypass access controls.
+* **`read_file` `VideoOptions` returns unavailable / empty video layer:**
+  Stop calling `VideoOptions` immediately—do **not** retry or probe the `.mp4`
+  with different `StartTime`/`FPS` windows (each call appends another heavy
+  `.mp4` payload into conversation history and triggers 5-minute stream idle
+  timeouts). Pivot straight to **Tier 1 audio** (if `<KEY>.mp4` is already
+  staged, run `ffmpeg -y -i "<SCRATCH_DIR>/<KEY>.mp4" -vn -c:a copy "<SCRATCH_DIR>/<KEY>.m4a"`
+  and read `<= 30 min` in 1 `AudioOptions` call) paired with **Tier 1.5**
+  (`extract-scenes --contact-sheet` or `sample-frames --contact-sheet`).
+* **Bilibili videos (missing captions & empty descriptions):**
+  Public Bilibili downloads rarely provide subtitles without authenticated
+  cookies and often leave `description` empty. Check the `Tags:` line printed by
+  `inspect-json` for topic/entity context, and start directly with **Tier 1
+  (Audio-Only)**—following `inspect-json`'s `Audio window guide:` (1 single
+  `AudioOptions` call covers up to 30 min / `1800000` ms). Escalate to
+  `extract-scenes` or `sample-frames --contact-sheet` only when visuals or
+  charts are needed.
 * **No subtitles found at Tier 0:**
-  Some videos disable captions or host non-text content. Proceed to **Tier 0.5
-  (Storyboard)**, **Tier 1 (Audio)**, **Tier 1.5 (Scene Keyframes)**, or
-  **Tier 2 (Video)**.
+  Some videos disable captions or host non-text content. For general speech
+  summaries/Q&A, start with **Tier 1 (Audio-Only)** (1 `AudioOptions` call if
+  `<= 30 min`), and add **Tier 0.5 (Storyboard)**, **Tier 1.5 (Scene Keyframes /
+  `sample-frames`)**, or **Tier 2 (Video)** only when visuals matter.
 * **`--download-sections` cuts slightly off-frame:**
   Include `--force-keyframes-at-cuts` (requires `ffmpeg`) for exact timestamps,
   or widen the range by +/- 5 seconds when skipping re-encoding.
@@ -182,6 +203,8 @@ user `PATH` under `%LOCALAPPDATA%\Microsoft\WinGet\Packages\...` (or
   - Using Medium/High reasoning instead of `XHigh` on video turns;
   - Defaulting to `ContentLayers: ["frames"]` whenever Tier 0 `.transcript.txt`
     already exists (avoiding redundant ASR or raw `"audio"` payload);
-  - Using **Tier 0.5 (`storyboard`)** or **Tier 1.5 (`extract-scenes --contact-sheet`)**
-    for visual orientation and slide-heavy talks (1 PNG image instead of dozens of
-    video frames).
+  - Never issue parallel `VideoOptions` probes on an untested `.mp4` or retry a
+    failing `VideoOptions` call (1 call covers 600 frames = 50 min at `0.2` FPS);
+  - Using **Tier 0.5 (`storyboard`)** or **Tier 1.5 (`extract-scenes --contact-sheet`
+    / `sample-frames --contact-sheet`)** for visual orientation and slide-heavy
+    talks (1 PNG image instead of dozens of video frames).

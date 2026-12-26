@@ -10,8 +10,8 @@ It pairs a tiered media-preparation workflow with Antigravity's native `read_fil
 | :--- | :--- | :--- |
 | **Tier 0** (Captions) | Pure speech/content tasks (summaries, Q&A, podcasts, talks) with clean subtitles | Two-step `yt-dlp --write-info-json` -> `video_prep.py inspect-json` -> single-track subtitle fetch -> `clean-vtt` |
 | **Tier 0.5** (Storyboard) | Fast visual overview / timeline skim on YouTube videos before downloading video | `video_prep.py storyboard` -> stitched timestamp-labeled PNG + `ImageOptions` |
-| **Tier 1** (Audio) | Missing/garbled captions, speaker tone, music, or non-speech audio | Compact `.m4a` (`64k`) + `AudioOptions` (up to 30 min per call) |
-| **Tier 1.5** (Keyframes) | Slide decks, lectures, whiteboards, diagrams, burned-in text, discrete coding steps | Video-only stream + `video_prep.py extract-scenes --contact-sheet` + `ImageOptions` |
+| **Tier 1** (Audio) | Default next step when Tier 0 has no subtitles (e.g., Bilibili) for general summaries/Q&A, or when tone/music/emotion matters | Compact `.m4a` (`64k`) + `AudioOptions` (up to 30 min in 1 call) |
+| **Tier 1.5** (Keyframes) | Slide decks, lectures, whiteboards, diagrams, burned-in text, charts, or targeted timestamp checks | Video-only stream + `video_prep.py extract-scenes` or `sample-frames --contact-sheet` + `ImageOptions` |
 | **Tier 2** (Native Video) | Motion, live UI demos, scrolling code, animations, `?t=` timestamps, or explicit requests | Compact full video (2A) or targeted clip (2B) + Two-Pass `VideoOptions` |
 
 Local or user-dropped media uses `video_prep.py prepare-local` (or `trim` for targeted ranges on oversized files) to verify compatibility and keep files within `read_file`'s 100 MB limit via lossless remuxing or fast stream-copy splitting.
@@ -68,9 +68,10 @@ git clone https://github.com/Wz2-z/video-understanding.git ~/.gemini/config/skil
 All subcommands except `storyboard` run completely offline:
 
 - `check [--fast]` — Verify `yt-dlp`, `ffmpeg`, `ffprobe`, and JS runtime availability (detects off-PATH WinGet binaries automatically).
-- `inspect-json <info.json>` — Summarize metadata, chapters, heatmap peaks, storyboards, single best subtitle track (avoiding HTTP 429 and AI auto-dubs), cached files, size estimates, and ready-to-run tiered `yt-dlp` commands.
+- `inspect-json <info.json>` — Summarize metadata, tags, chapters, heatmap peaks, storyboards, audio window guide, single best subtitle track (avoiding HTTP 429 and AI auto-dubs), cached files, size estimates, and ready-to-run tiered `yt-dlp` commands.
 - `clean-vtt <file.vtt|.srt>` — Deduplicate and clean subtitles into chapter-headed paragraphs (or `--raw-lines`).
 - `storyboard <info.json>` — Fetch and stitch YouTube storyboard JPEG sheets into a timestamp-labeled overview PNG.
 - `prepare-local <media>` — Inspect, remux, instant stream-copy split, or transcode local media into `<= 95 MB` parts.
 - `trim <media> --start <TS> --end <TS>` — Stream-copy trim a targeted clip from a large local media file.
 - `extract-scenes <video>` — Extract timestamped scene-change PNG keyframes and an optional `--contact-sheet`.
+- `sample-frames <video>` — Extract PNG frames at explicit `--timestamps` or uniform `--interval` with an optional Windows-safe `--contact-sheet`.

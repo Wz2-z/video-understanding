@@ -12,6 +12,7 @@ Subcommands:
   prepare-local   Check, remux, stream-copy split, or transcode local media into <=95 MB parts.
   trim            Stream-copy trim a targeted [start, end] clip from a large local media file.
   extract-scenes  Extract timestamped scene-change PNG keyframes (and optional contact sheet).
+  sample-frames   Extract PNG frames at explicit timestamps or fixed intervals (and optional contact sheet).
 """
 
 from __future__ import annotations
@@ -296,7 +297,7 @@ def _filter_usable_subs(raw: Dict) -> Dict[str, List[Dict]]:
     usable: Dict[str, List[Dict]] = {}
     for lang, entries in (raw or {}).items():
         low = lang.lower()
-        if low == "live_chat" or low.startswith("live_chat"):
+        if low == "live_chat" or low.startswith("live_chat") or low == "danmaku" or low.startswith("danmaku"):
             continue
         if isinstance(entries, list) and len(entries) > 0:
             usable[lang] = entries
@@ -698,15 +699,16 @@ EXPIRE_PATH_RE = re.compile(r"/expire/(\d+)(?:/|$)")
 
 
 def _extract_url_expire(url: str) -> Optional[int]:
-    """Extract Unix `expire=` timestamp from a URL's query string or path."""
+    """Extract Unix `expire=` (YouTube) or `deadline=` (Bilibili) timestamp from a URL."""
     if not url:
         return None
     try:
         parsed = urllib.parse.urlparse(url)
         qs = urllib.parse.parse_qs(parsed.query)
-        vals = qs.get("expire")
-        if vals and vals[0].isdigit():
-            return int(vals[0])
+        for key in ("expire", "deadline"):
+            vals = qs.get(key)
+            if vals and vals[0].isdigit():
+                return int(vals[0])
         m = EXPIRE_PATH_RE.search(parsed.path)
         if m:
             return int(m.group(1))
@@ -786,6 +788,25 @@ def _check_info_json_freshness(
 
 DESC_URL_RE = re.compile(r"https?://[^\s<>\"'()]+")
 DESC_TS_LINE_RE = re.compile(r"(?:^|\s|\[)(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\]|\s|$|[-–—])")
+
+
+def _format_tags(raw_tags: Optional[List], max_tags: int = 20) -> str:
+    """Format up to max_tags non-empty tags as a compact comma-separated string."""
+    if not isinstance(raw_tags, list):
+        return ""
+    seen = set()
+    cleaned: List[str] = []
+    for t in raw_tags:
+        s = str(t).strip() if t is not None else ""
+        if s and s not in seen:
+            seen.add(s)
+            cleaned.append(s)
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_tags:
+        return ", ".join(cleaned)
+    extra = len(cleaned) - max_tags
+    return f"{', '.join(cleaned[:max_tags])} ... (+{extra} more)"
 
 
 def _format_description_preview(
@@ -1114,6 +1135,10 @@ def cmd_inspect_json(args: argparse.Namespace) -> int:
     if webpage_url:
         print(f"URL:         {webpage_url}")
 
+    tags_line = _format_tags(data.get("tags"), max_tags=20)
+    if tags_line:
+        print(f"Tags:        {tags_line}")
+
     is_fresh, fresh_note = _check_info_json_freshness(data, path=path, selected_sub=selected_sub)
     if is_fresh:
         print(f"Metadata:    FRESH ({fresh_note}) — commands below use --load-info-json to reuse cached metadata")
@@ -1376,8 +1401,40 @@ def cmd_inspect_json(args: argparse.Namespace) -> int:
         f'--force-keyframes-at-cuts -f "{fmt_2b}" --merge-output-format mp4 -o "{clip_tmpl}" {source_arg}'
     )
 
+    audio_calls: Optional[int] = None
+    if duration and duration > 0:
+        audio_calls = max(1, int(math.ceil(float(duration) / 1800.0)))
+
     print("\nRecommendation:")
-    if cap_2a_fits is True:
+    if selected_sub is None:
+        audio_size_str = f"~{fmt_mb(audio_est)}" if audio_est is not None else "size unknown"
+        if audio_calls == 1:
+            audio_fit_str = f"fits in 1 read_file AudioOptions call ({fmt_ts(duration)} <= 30 min)"
+        elif audio_calls and audio_calls > 1:
+            audio_fit_str = f"needs {audio_calls} read_file AudioOptions calls (max 30 min/call)"
+        else:
+            audio_fit_str = "read with AudioOptions (max 30 min/call)"
+        print(
+            f"  - No usable captions: start with Tier 1 Audio-Only ({audio_size_str}; {audio_fit_str}) "
+            "for general summaries or speech Q&A."
+        )
+        if cap_2a_fits is True:
+            print(
+                f"  - Escalate to visuals only if charts/slides/UI matter: use Tier 1.5 (<={cap_15}p video-only + "
+                f"extract-scenes/sample-frames) or Tier 2 Option 2A (full <={cap_2a}p H.264 .mp4 fits under 95 MB)."
+            )
+        elif cap_2a_fits is False:
+            print(
+                f"  - Escalate to visuals only if charts/slides/UI matter: full video exceeds 95 MB even at <={cap_2a}p "
+                f"— use Tier 1.5 (<={cap_15}p video-only + extract-scenes/sample-frames) or Option 2B (--download-sections) "
+                "for targeted ranges (or stream-copy split with prepare-local)."
+            )
+        else:
+            print(
+                f"  - Escalate to visuals only if charts/slides/UI matter: video size unknown — use Tier 1.5 "
+                f"(<={cap_15}p video-only + extract-scenes/sample-frames), Option 2A (<={cap_2a}p), or Option 2B (<={cap_2b}p)."
+            )
+    elif cap_2a_fits is True:
         print(
             f"  - Full <={cap_2a}p H.264 .mp4 fits safely under 95 MB for Tier 2 Option 2A; "
             f"use Tier 1.5 (<={cap_15}p video-only) for crisp slides/code keyframes."
@@ -1394,7 +1451,18 @@ def cmd_inspect_json(args: argparse.Namespace) -> int:
             f"use Option 2A (<={cap_2a}p) for full video or Option 2B (<={cap_2b}p) for targeted moments."
         )
 
-    if duration:
+    if duration and duration > 0:
+        dur_ms = int(round(float(duration) * 1000))
+        if audio_calls == 1:
+            print(
+                f"  - Audio window guide: {fmt_ts(duration)} fits in 1 read_file AudioOptions call "
+                f"(max 30 min / 1800000 ms per call; StartTime=0, EndTime={dur_ms})."
+            )
+        else:
+            print(
+                f"  - Audio window guide: {fmt_ts(duration)} needs {audio_calls} read_file AudioOptions calls "
+                "(max 30 min / 1800000 ms per call)."
+            )
         print(
             f"  - Skim window guide: at 0.2 FPS (1 frame/5s), {fmt_ts(duration)} = "
             f"{max(1, int(math.ceil(duration * 0.2)))} frames (max 600 frames/call = 50 min)."
@@ -2808,6 +2876,260 @@ def cmd_extract_scenes(args: argparse.Namespace) -> int:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def resolve_sample_timestamps(
+    timestamps_raw: Optional[str] = None,
+    interval: Optional[float] = None,
+    start_raw: Optional[str] = None,
+    end_raw: Optional[str] = None,
+    duration: Optional[float] = None,
+    max_frames: int = 24,
+) -> Tuple[List[float], List[float], int]:
+    """Resolve, validate, and cap sample timestamps.
+
+    Returns (selected_timestamps, skipped_out_of_range, raw_valid_count).
+    Raises ValueError on invalid arguments.
+    """
+    cap = max(1, int(max_frames))
+    skipped: List[float] = []
+    candidates: List[float] = []
+
+    if timestamps_raw is not None:
+        tokens = [tok.strip() for tok in timestamps_raw.split(",") if tok.strip()]
+        if not tokens:
+            raise ValueError("--timestamps must contain at least one timestamp (e.g. '2,6,02:16').")
+        parsed: List[float] = []
+        for tok in tokens:
+            ts = parse_time_arg(tok)
+            if ts < 0:
+                raise ValueError(f"Negative timestamp not allowed: {tok!r}")
+            parsed.append(ts)
+        # Deduplicate while sorting chronologically
+        seen_ts = set()
+        for ts in sorted(parsed):
+            key = round(ts, 3)
+            if key not in seen_ts:
+                seen_ts.add(key)
+                if duration is not None and duration > 0 and ts >= duration:
+                    skipped.append(ts)
+                else:
+                    candidates.append(ts)
+    elif interval is not None:
+        step = float(interval)
+        if step <= 0:
+            raise ValueError("--interval must be greater than 0 seconds.")
+        start_sec = parse_time_arg(start_raw) if start_raw else 0.0
+        end_sec = parse_time_arg(end_raw) if end_raw else None
+
+        if duration is not None and duration > 0 and start_sec >= duration:
+            raise ValueError(
+                f"--start ({fmt_ts(start_sec)}) is at or beyond media duration ({fmt_ts(duration)})."
+            )
+
+        if end_sec is None:
+            if duration is None or duration <= 0:
+                raise ValueError(
+                    "Could not determine media duration via ffprobe; pass --end <TIMESTAMP> with --interval."
+                )
+            effective_end = float(duration)
+            strict_eof = True
+        else:
+            if end_sec <= start_sec:
+                raise ValueError("--end must be greater than --start.")
+            if duration is not None and duration > 0 and end_sec >= duration:
+                effective_end = float(duration)
+                strict_eof = True
+            else:
+                effective_end = float(end_sec)
+                strict_eof = False
+
+        k = 0
+        # Limit loop safely before subsampling
+        while True:
+            t = start_sec + k * step
+            if strict_eof:
+                if t >= effective_end - 0.05:
+                    break
+            else:
+                if t > effective_end + 1e-6:
+                    break
+            candidates.append(round(t, 3))
+            k += 1
+            if k > 100000:
+                break
+        if not candidates and start_sec < effective_end:
+            candidates.append(round(start_sec, 3))
+    else:
+        raise ValueError("Provide either --timestamps or --interval.")
+
+    raw_valid_count = len(candidates)
+    if raw_valid_count > cap:
+        if cap == 1:
+            selected = [candidates[0]]
+        else:
+            indices = [int(round(i * (raw_valid_count - 1) / (cap - 1))) for i in range(cap)]
+            seen_ix = set()
+            selected = []
+            for ix in indices:
+                if ix not in seen_ix:
+                    seen_ix.add(ix)
+                    selected.append(candidates[ix])
+    else:
+        selected = candidates
+
+    return selected, skipped, raw_valid_count
+
+
+def cmd_sample_frames(args: argparse.Namespace) -> int:
+    src = Path(args.input_file).resolve()
+    if not src.is_file():
+        print(f"Error: file not found: {src}", file=sys.stderr)
+        return 1
+
+    max_frames = max(1, int(args.max_frames))
+    max_width = max(0, int(args.width))
+    cols = max(1, int(args.cols))
+
+    ffmpeg, _ = find_binary("ffmpeg")
+    ffprobe, _ = find_binary("ffprobe")
+    if not ffmpeg:
+        print("Error: ffmpeg not found; cannot sample frames.", file=sys.stderr)
+        return 1
+
+    duration: Optional[float] = None
+    is_portrait = False
+    if ffprobe:
+        try:
+            meta = run_ffprobe(ffprobe, src)
+            dur_str = (meta.get("format") or {}).get("duration")
+            if dur_str:
+                duration = float(dur_str)
+            v_streams = [
+                s
+                for s in (meta.get("streams") or [])
+                if s.get("codec_type") == "video" and (s.get("disposition") or {}).get("attached_pic") != 1
+            ]
+            if v_streams:
+                w = int(v_streams[0].get("width") or 0)
+                h = int(v_streams[0].get("height") or 0)
+                if w > 0 and h > w:
+                    is_portrait = True
+        except Exception as exc:
+            print(f"Warning: ffprobe inspection failed ({exc}).", file=sys.stderr)
+
+    if args.timestamps is not None and (args.start is not None or args.end is not None):
+        print("Note: --start/--end apply only to --interval mode and are ignored with --timestamps.", file=sys.stderr)
+
+    try:
+        selected_ts, skipped_ts, raw_valid_count = resolve_sample_timestamps(
+            timestamps_raw=args.timestamps,
+            interval=args.interval,
+            start_raw=args.start,
+            end_raw=args.end,
+            duration=duration,
+            max_frames=max_frames,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if skipped_ts:
+        skipped_str = ", ".join(fmt_ts(t) for t in skipped_ts[:10])
+        more = f" (+{len(skipped_ts) - 10} more)" if len(skipped_ts) > 10 else ""
+        print(
+            f"Note: skipped {len(skipped_ts)} out-of-range timestamp(s) >= duration {fmt_ts(duration)}: "
+            f"{skipped_str}{more}",
+            file=sys.stderr,
+        )
+
+    if not selected_ts:
+        dur_label = fmt_ts(duration) if duration is not None else "unknown"
+        print(
+            f"Error: no valid timestamps remain within media duration ({dur_label}).",
+            file=sys.stderr,
+        )
+        return 1
+
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", src.stem).strip("_") or "video"
+
+    # Clean stale sample outputs for this stem
+    _cleanup_glob(out_dir, f"{stem}_sample_[0-9]*_*.png")
+    sheet_path = out_dir / f"{stem}_sample_contact_sheet.png"
+    if args.contact_sheet and sheet_path.exists():
+        try:
+            sheet_path.unlink()
+        except OSError:
+            pass
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".samples_{stem}_", dir=str(out_dir)))
+    try:
+        def _extract_one(idx_ts: Tuple[int, float]) -> Tuple[int, float, Optional[Path], str]:
+            idx, ts_sec = idx_ts
+            tmp_png = tmp_dir / f"raw_{idx:04d}.png"
+            cmd = [ffmpeg, "-y", "-ss", f"{ts_sec:.3f}", "-i", str(src), "-frames:v", "1"]
+            if max_width > 0:
+                cmd.extend(["-vf", f"scale='min({max_width},iw)':-2"])
+            cmd.extend(["-update", "1", str(tmp_png)])
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if proc.returncode == 0 and tmp_png.is_file() and tmp_png.stat().st_size > 0:
+                return idx, ts_sec, tmp_png, ""
+            err_tail = (proc.stderr or "").strip().splitlines()[-1:] or [f"exit {proc.returncode}"]
+            return idx, ts_sec, None, err_tail[0]
+
+        results: List[Tuple[int, float, Optional[Path], str]] = []
+        workers = max(1, min(4, len(selected_ts)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_extract_one, list(enumerate(selected_ts, start=1))))
+
+        results.sort(key=lambda item: item[0])
+        final_frames: List[Tuple[float, Path]] = []
+        for _orig_idx, ts_sec, tmp_png, err_msg in results:
+            if tmp_png is None:
+                print(f"Warning: could not extract frame at [{fmt_ts(ts_sec)}] ({err_msg}); skipping.", file=sys.stderr)
+                continue
+            out_idx = len(final_frames) + 1
+            dest = out_dir / f"{stem}_sample_{out_idx:03d}_{fmt_ts_slug(ts_sec)}.png"
+            shutil.move(str(tmp_png), str(dest))
+            final_frames.append((ts_sec, dest))
+
+        if not final_frames:
+            print("Error: ffmpeg failed to extract any frames at the requested timestamps.", file=sys.stderr)
+            return 1
+
+        print("STATUS: FRAMES_SAMPLED")
+        print(f"SOURCE: {src}")
+        if args.timestamps is not None:
+            print(f"MODE: timestamps (valid={raw_valid_count}, skipped_out_of_range={len(skipped_ts)})")
+        else:
+            win_start = fmt_ts(parse_time_arg(args.start) if args.start else 0.0)
+            win_end = fmt_ts(parse_time_arg(args.end)) if args.end else (fmt_ts(duration) if duration else "end")
+            print(f"MODE: interval={float(args.interval):g}s, window=[{win_start} - {win_end}]")
+        print(f"KEPT_FRAMES: {len(final_frames)} (max_frames={max_frames})")
+        print("FRAMES:")
+        for idx, (ts_sec, fpath) in enumerate(final_frames, start=1):
+            print(f"  {idx:03d} | [{fmt_ts(ts_sec)}] | {fpath} | {fmt_kb_or_mb(fpath.stat().st_size)}")
+
+        if args.contact_sheet:
+            ok, (c, r), labeled = _build_contact_sheet(ffmpeg, final_frames, sheet_path, cols, is_portrait)
+            if ok:
+                label_note = "labeled" if labeled else "unlabeled fallback"
+                print(
+                    f"CONTACT_SHEET: {sheet_path} ({c}x{r} grid, {label_note}, {fmt_kb_or_mb(sheet_path.stat().st_size)})"
+                )
+            else:
+                print("Warning: failed to generate sample contact sheet.", file=sys.stderr)
+        return 0
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Video understanding helper script")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -2881,6 +3203,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--no-include-first", action="store_true", help="Do not force-capture the opening frame (n=0)")
     p_sc.add_argument("--contact-sheet", action="store_true", help="Also generate a timestamp-labeled grid contact sheet PNG")
     p_sc.add_argument("--cols", type=int, default=3, help="Columns in the contact sheet grid (default 3)")
+
+    p_sf = sub.add_parser(
+        "sample-frames",
+        help="Extract PNG frames at explicit timestamps or fixed intervals (Tier 1.5)",
+    )
+    p_sf.add_argument("input_file", help="Path to local or downloaded video file")
+    p_sf.add_argument("--out-dir", required=True, help="Output scratch directory for PNG frames")
+    sf_mode = p_sf.add_mutually_exclusive_group(required=True)
+    sf_mode.add_argument(
+        "--timestamps",
+        help="Comma-separated timestamps to sample (e.g. '2,6,02:16,04:04')",
+    )
+    sf_mode.add_argument(
+        "--interval",
+        type=float,
+        help="Uniform sampling interval in seconds (optionally bounded by --start/--end)",
+    )
+    p_sf.add_argument("--start", help="Optional start timestamp for --interval mode")
+    p_sf.add_argument("--end", help="Optional end timestamp for --interval mode")
+    p_sf.add_argument("--max-frames", type=int, default=24, help="Maximum PNG frames to keep (default 24)")
+    p_sf.add_argument("--width", type=int, default=1280, help="Max width in px for extracted PNGs (0 = keep original, default 1280)")
+    p_sf.add_argument("--contact-sheet", action="store_true", help="Also generate a timestamp-labeled grid contact sheet PNG")
+    p_sf.add_argument("--cols", type=int, default=3, help="Columns in the contact sheet grid (default 3)")
     return p
 
 
@@ -2900,6 +3245,8 @@ def main() -> int:
         return cmd_trim(args)
     if args.cmd == "extract-scenes":
         return cmd_extract_scenes(args)
+    if args.cmd == "sample-frames":
+        return cmd_sample_frames(args)
     return 1
 
 
